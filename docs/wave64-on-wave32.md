@@ -50,14 +50,21 @@ SGPRs of both halves and the tests fail if they ever differ.
 
 ### Synchronisation
 
-* **One console wave per group** (≤ 64 threads: kernel mode, most compute, ES+GS):
-  `GroupMemoryBarrierWithGroupSync` between writing and reading the slot. All hardware
-  waves of the group are the two halves of the same console wave, which execute the same
-  sequence of exchanges, so every barrier is reached by both. Portable (no forward-progress
-  assumption) and cheap.
-* **Several console waves per group** (mesh: 128 threads, compute > 64 threads): a group
-  barrier would also wait for the *other* console waves, whose control flow may differ (wave
-  index, per-wave data). Each pair instead meets through groupshared arrival counters:
+The HLSL translation pairs the halves through arrival counters (below) in every group by
+default since #798: a group barrier that the two halves ever reach in different places
+hangs the SM until a TDR, the bounded wait does not. `XCL_WAVE64_SPIN=0` brings back the
+barrier for groups of one console wave. The direct DXIL backend (`XCL_DIRECT_DXIL=1`) still
+uses the barrier there (`Partner::Present` in `dxil/kernel.rs`) and ignores the variable.
+
+* **One console wave per group** (≤ 64 threads: kernel mode, most compute, ES+GS), with
+  the barrier: `GroupMemoryBarrierWithGroupSync` between writing and reading the slot. All
+  hardware waves of the group are the two halves of the same console wave, which execute the
+  same sequence of exchanges, so every barrier is reached by both. Portable (no
+  forward-progress assumption) and cheap.
+* **Several console waves per group** (mesh: 128 threads, compute > 64 threads), and by
+  default every group: a group barrier would also wait for the *other* console waves, whose
+  control flow may differ (wave index, per-wave data). Each pair instead meets through
+  groupshared arrival counters:
   every lane stores its slot word(s) and fences (`GroupMemoryBarrier`); the wave's lane
   count (`WaveActiveCountBits` – a wave operation, so all its lanes have fenced) goes into
   its half's counter in one atomic; one lane waits until the partner's counter reaches
@@ -68,8 +75,7 @@ SGPRs of both halves and the tests fail if they ever differ.
   pair – should not happen, see hazards), the wave stops exchanging (`xcl_x_dead`) and
   finishes with half-local values instead of hanging the GPU until a TDR. This relies on
   co-resident waves of one group making progress, which holds on GPUs (all waves of a group
-  are resident on one SM / CU) but not necessarily on WARP. `XCL_WAVE64_SPIN=1` forces this
-  variant everywhere (the test suite passes with it too).
+  are resident on one SM / CU) but not necessarily on WARP.
 
 A console wave whose upper half does not exist (group of 32 or 96 threads) exchanges with
 nobody: the missing lanes count as inactive (ballot bits 0), exactly as on the console. The
@@ -98,7 +104,8 @@ it. A program that really uses the whole 32 KB of LDS therefore loses its top dw
    of non-consecutive thread indices for 3-D groups (`gpu_split_wave64_waves_diverge` fails
    without the remap).
 4. **`WaveReadLaneAt` with a per-lane index** – used inside a half as before.
-5. **Forward progress** – only the multi-wave variant spins; see above.
+5. **Forward progress** – the counter variant spins (by default every group in HLSL, groups
+   of several console waves in direct DXIL); see above.
 
 ### Masks read lane by lane
 
