@@ -72,6 +72,7 @@ pub fn wanted_here() -> crate::gpu::recomp::dxc::Wanted {
 
 /// A worker's build of `p` (`preload`: by one of the lowest-priority workers).
 fn build(p: &Arc<Pending>, job: Job, preload: bool) {
+    crate::prof_zone!("async PSO build", if preload { "preload" } else { "on demand" });
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL};
     BUILDING.with(|b| *b.borrow_mut() = Some(p.clone()));
     if preload {

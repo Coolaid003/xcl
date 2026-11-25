@@ -1004,6 +1004,7 @@ pub(super) unsafe extern "system" fn allocate_upload_memory(this: *mut c_void, s
 }
 
 unsafe fn translated_dispatch(this: *mut c_void, list: &ID3D12GraphicsCommandList, pso: usize, x: u32, y: u32, z: u32) -> Result<(), String> {
+    crate::prof_zone!("translated dispatch");
     if super::present::trace_frame() {
         trace_fullscreen(this, pso, [x, y, z]);
     }
