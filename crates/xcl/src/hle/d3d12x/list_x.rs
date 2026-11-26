@@ -2766,6 +2766,32 @@ unsafe fn reset_segment(next: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_
     })
 }
 
+/// Records `p` empty and closed on `alloc`, to take a place in a recording; false: it could not be.
+unsafe fn record_empty(p: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_TYPE) -> bool {
+    let ext = *(p as *const usize);
+    let hr = reset_segment(p, alloc, ty, 0);
+    real::preserve_vtable(p, ext);
+    if hr < 0 {
+        return false;
+    }
+    reset_copy_scratch(p);
+    let hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(p, PC_CLOSE)(p);
+    real::preserve_vtable(p, ext);
+    hr >= 0
+}
+
+/// What XCL tracks of the list `from` goes to `to`, which takes its place in a recording.
+fn move_list_state(from: usize, to: usize) {
+    let mut g = LISTS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    let Some(s) = m.remove(&from) else { return };
+    if let Some(mut old) = m.insert(to, s) {
+        old.clear_sparse_writes();
+        old.clear_write64_signals();
+        old.clear_waits();
+    }
+}
+
 /// Ends `list`'s segment and opens the next; with `dispatch`, a closed segment for it comes between.
 unsafe fn split(list: *mut c_void, dispatch: Option<Deferred>) -> Option<*mut c_void> {
     let wrapper = super::title_list::wrapper_of(list)?;
@@ -2835,10 +2861,32 @@ unsafe fn split(list: *mut c_void, dispatch: Option<Deferred>) -> Option<*mut c_
     let close_hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(list, PC_CLOSE)(list);
     real::preserve_vtable(list, ext);
     if close_hr < 0 {
+        // a list whose Close failed removes the device when it is submitted, and no Reset opens
+        // it again: a closed, empty list takes its place in the recording with what XCL keeps of
+        // it (its waits, Write64 signals and CPU writes; what it recorded for the GPU is lost),
+        // and the recording goes on in `next` (the failed list does not hold the allocator)
         static CLOSE_ERR: AtomicU64 = AtomicU64::new(0);
-        warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x})"));
-        super::title_list::put_spare(wrapper, next);
-        return None;
+        let stand = super::title_list::pop_spare(wrapper).or_else(|| next_segment_list(dev.as_raw(), ty));
+        let goes_on = stand.is_some();
+        let stand = stand.unwrap_or(next);
+        // (a list made closed is no submittable recording until it is Reset)
+        if !record_empty(stand, alloc, ty) {
+            super::title_list::release_segment(stand);
+            if goes_on {
+                super::title_list::put_spare(wrapper, next);
+            }
+            warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x}), and no list could take its place"));
+            return None;
+        }
+        move_list_state(list as usize, stand as usize);
+        super::title_textures::list_reset(list as usize);
+        super::title_list::replace_failed(wrapper, list, stand);
+        if !goes_on {
+            // (with no list to go on in, the title records on in the failed one, for nothing)
+            warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x}); the rest of the recording is lost"));
+            return None;
+        }
+        warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x}); what the list recorded before the split is lost"));
     }
 
     let init_pso = if ty == D3D12_COMMAND_LIST_TYPE_COPY {
@@ -7426,6 +7474,154 @@ mod tests {
             assert_eq!(refs_left(s2), 0, "the split released the list whose Reset failed, once");
 
             assert_eq!(release_w(w), 0);
+        }
+    }
+
+    /// A direct list of a title wrapper, its queue and allocator, and a readback buffer for
+    /// `mark` (None: no adapter).
+    unsafe fn split_close_rig() -> Option<(ID3D12Device, ID3D12CommandQueue, ID3D12CommandAllocator, *mut c_void, *mut c_void, ID3D12Resource)> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        let dev = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0).ok()?;
+        let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }).unwrap();
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+        let a = alloc.as_raw() as usize;
+        let primary = dev.CreateCommandList::<_, _, ID3D12GraphicsCommandList>(0, ty, &alloc, None).unwrap().into_raw();
+        real::adopt(primary, real::Kind::CommandList);
+        on_create(primary, a, 0, ty);
+        super::super::bind::reset(primary, a, 0);
+        let w = super::super::title_list::wrap(primary);
+        let mut rb: Option<ID3D12Resource> = None;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
+        Some((dev, q, alloc, primary, w, rb.unwrap()))
+    }
+
+    /// The PC lists `w`'s submit runs.
+    fn segments_of(w: *mut c_void) -> Vec<*mut c_void> {
+        let mut s = Vec::new();
+        assert!(super::super::title_list::push_segments(w, &mut s));
+        s
+    }
+
+    /// Writes `value` at `at` of `rb` on the GPU, recorded on `list`.
+    unsafe fn mark(list: *mut c_void, rb: &ID3D12Resource, at: u64, value: u32) {
+        type F = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, *const D3D12_WRITEBUFFERIMMEDIATE_MODE);
+        let p = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: rb.GetGPUVirtualAddress() + at, Value: value };
+        pc::<F>(list, PC_WRITE_BUFFER_IMMEDIATE)(list, 1, &p, &D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT);
+    }
+
+    /// Submits `segs` on `q` as the title's ExecuteCommandLists does and waits for the GPU: false
+    /// when the device was removed.
+    unsafe fn submit_segments(dev: &ID3D12Device, q: &ID3D12CommandQueue, segs: &[*mut c_void]) -> bool {
+        execute_with_waits_on(q.as_raw(), segs, |chunk| {
+            type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
+            let exec: ExecFn = std::mem::transmute(*(*(q.as_raw() as *const *const usize)).add(PC_QUEUE_EXECUTE_COMMAND_LISTS));
+            exec(q.as_raw(), chunk.len() as u32, chunk.as_ptr());
+            signal_write64_fences(q.as_raw(), chunk);
+        });
+        let Ok(done) = dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return false };
+        q.Signal(&done, 1).is_ok() && crate::gpu::fence::wait(&done, 1, dev, None, 5000).is_ok() && dev.GetDeviceRemovedReason().is_ok()
+    }
+
+    /// Makes the native Close of `list` fail, as a recording the runtime refuses does: a pipeline
+    /// statistics query begun and not ended (XCL ends only occlusion queries at a split).
+    unsafe fn refuse_close(dev: &ID3D12Device, list: *mut c_void) -> ID3D12QueryHeap {
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, Count: 1, NodeMask: 0 }, &mut heap).unwrap();
+        let heap = heap.unwrap();
+        pc::<QueryFn>(list, PC_BEGIN_QUERY)(list, heap.as_raw() as usize, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+        heap
+    }
+
+    /// A mid-list split whose Close fails does not submit the list it could not close (that
+    /// removes the device): a closed list takes its place with its Write64 signal, the recording
+    /// goes on in the next segment, and the title's next Reset records on another list, since
+    /// the failed one cannot be Reset. Before, the failed list stayed in the recording.
+    #[test]
+    fn a_split_whose_close_fails_leaves_that_list_out_and_goes_on() {
+        unsafe {
+            let Some((dev, q, alloc, primary, w, rb)) = split_close_rig() else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            let slot = |i: usize| *(*(w as *const *const usize)).add(i);
+            let close: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(slot(9));
+            let reset: unsafe extern "system" fn(*mut c_void, usize, usize) -> i32 = std::mem::transmute(slot(10));
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(2));
+            let cells = Box::new([AtomicU64::new(0), AtomicU64::new(1)]);
+            let va = |i: usize| &cells[i] as *const AtomicU64 as u64;
+            let ge = D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32;
+
+            mark(primary, &rb, 0, 0x1111);
+            let _heap = refuse_close(&dev, primary);
+            note_write64_recorded(primary, va(0), 1);
+            wait64_x(primary, va(1), ge, 1, 0, 0);
+            let segs = segments_of(w);
+            assert_eq!(segs.len(), 2, "the split went on");
+            assert!(!segs.contains(&primary), "the list whose Close failed is not submitted");
+            mark(segs[1], &rb, 4, 0x2733);
+            assert_eq!(close(w), 0, "the title's Close finds its list recording");
+
+            assert!(submit_segments(&dev, &q, &segments_of(w)), "the device stays");
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let got = [*(p as *const u32), *(p as *const u32).add(1)];
+            rb.Unmap(0, None);
+            assert_eq!(got, [0, 0x2733], "what was recorded after the split ran on the GPU");
+            let submitted = SYNC_GRAPH.lock().unwrap().as_ref().unwrap().cells.get(&va(0)).map(|c| c.submitted_max);
+            assert_eq!(submitted, Some(1), "the failed list's Write64 was signalled in its place");
+
+            // the next recording: the primary cannot be Reset, another list records
+            assert_eq!(reset(w, alloc.as_raw() as usize, 0), 0);
+            let segs = segments_of(w);
+            assert_eq!(segs.len(), 1);
+            assert_ne!(segs[0], primary);
+            mark(segs[0], &rb, 8, 0x3344);
+            assert_eq!(close(w), 0);
+            assert!(submit_segments(&dev, &q, &segments_of(w)), "the device stays");
+
+            assert_eq!(release(w), 0);
+            if let Some(g) = SYNC_GRAPH.lock().unwrap().as_mut() {
+                for i in 0..2 {
+                    g.cells.remove(&va(i));
+                }
+            }
+        }
+    }
+
+    /// A mid-list split whose Close fails with no list to go on in still leaves the failed list
+    /// out of the submission: the title records on in it, for nothing, and its Close fails.
+    #[test]
+    fn a_split_whose_close_fails_without_a_list_to_go_on_in_submits_none_of_it() {
+        unsafe {
+            let Some((dev, q, _alloc, primary, w, _rb)) = split_close_rig() else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            let slot = |i: usize| *(*(w as *const *const usize)).add(i);
+            let close: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(slot(9));
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(2));
+            // the next segment is a spare; none is had in place of the failed list
+            let spare = real::create_closed_pc_command_list(dev.as_raw(), D3D12_COMMAND_LIST_TYPE_DIRECT).expect("a closed list");
+            super::super::title_list::put_spare(w, spare);
+            let _heap = refuse_close(&dev, primary);
+            NO_NEW_SEGMENT.with(|f| f.set(true));
+            let next = split(primary, None);
+            NO_NEW_SEGMENT.with(|f| f.set(false));
+            assert!(next.is_none());
+            assert_eq!(segments_of(w), vec![spare], "the spare stands in the failed list's place");
+            assert!(close(w) < 0, "the title's Close reports the failure");
+            assert!(submit_segments(&dev, &q, &segments_of(w)), "the device stays");
+            assert_eq!(release(w), 0);
         }
     }
 
