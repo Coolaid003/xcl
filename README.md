@@ -368,11 +368,24 @@ The manifest calls these states **XCL-cold** and **XCL-warm**. GPU driver caches
 driver-controlled and are explicitly recorded as `uncontrolled`; this is not a fully cold-driver
 benchmark.
 
+Compare two completed artifact folders without modifying them:
+
+```powershell
+.\scripts\perf-compare.ps1 -Baseline 'D:\xcl-perf\main' -Candidate 'D:\xcl-perf\change' > comparison.json
+```
+
+The console shows the raw cold/warm duration and exit/timeout state; the redirected JSON keeps
+those values and their raw deltas. The tool refuses different workload fingerprints or identity
+algorithm/versions, run order, requested duration or startup timeout, runtime environment, system,
+GPU, or GPU driver. Missing values are labelled as missing; it does not infer significance or
+percentages.
+
 ## Tests
 
 ```powershell
 .\scripts\test.ps1                         # cargo build --workspace + cargo test --workspace
 .\scripts\perf-run.tests.ps1               # cold/warm runner fixture (no game is run)
+.\scripts\perf-compare.tests.ps1           # comparison fixture (synthetic artifacts)
 ```
 
 Unit tests, an end-to-end test with our own "console title" (`tests/testtitle`) and GPU tests
