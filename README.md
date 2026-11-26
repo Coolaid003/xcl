@@ -355,6 +355,12 @@ changed, or deleted. The output folder contains only each run's `xcl.log` and `r
 a versioned `manifest.json` with the commit, run order, hardware/toolchain, selected XCL
 environment, cache identity, durations, and exit status. It contains no game files or cache data.
 
+The manifest identifies the workload with a SHA-256 metadata fingerprint over its sorted relative
+file paths, lengths, and UTC modification-time ticks. Only the fingerprint and its algorithm/version
+are recorded; the inventory's file names and absolute paths are not persisted. This is a metadata
+fingerprint, not a content hash: a content change that preserves the path, length, and modification
+time is not detected.
+
 The manifest calls these states **XCL-cold** and **XCL-warm**. GPU driver caches are
 driver-controlled and are explicitly recorded as `uncontrolled`; this is not a fully cold-driver
 benchmark.
