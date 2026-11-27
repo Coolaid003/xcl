@@ -2795,7 +2795,8 @@ fn move_list_state(from: usize, to: usize) {
 /// Ends `list`'s segment and opens the next; with `dispatch`, a closed segment for it comes between.
 unsafe fn split(list: *mut c_void, dispatch: Option<Deferred>) -> Option<*mut c_void> {
     let wrapper = super::title_list::wrapper_of(list)?;
-    if !super::title_list::can_split(wrapper, 1 + dispatch.is_some() as usize) {
+    // (a list whose Close failed records for nothing; its Close fails again)
+    if !super::title_list::can_split(wrapper, 1 + dispatch.is_some() as usize) || super::title_list::close_failed(wrapper, list) {
         return None;
     }
     let ty = list_type(list);
@@ -2875,12 +2876,14 @@ unsafe fn split(list: *mut c_void, dispatch: Option<Deferred>) -> Option<*mut c_
             if goes_on {
                 super::title_list::put_spare(wrapper, next);
             }
-            warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x}), and no list could take its place"));
+            // (the failed list still leaves the submission; what XCL keeps of it goes with it)
+            super::title_list::replace_failed(wrapper, list, None);
+            warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x}), and no list could take its place; the recording is lost"));
             return None;
         }
         move_list_state(list as usize, stand as usize);
         super::title_textures::list_reset(list as usize);
-        super::title_list::replace_failed(wrapper, list, stand);
+        super::title_list::replace_failed(wrapper, list, Some(stand));
         if !goes_on {
             // (with no list to go on in, the title records on in the failed one, for nothing)
             warn(&CLOSE_ERR, "mid-list split", format_args!("Close failed ({close_hr:#x}); the rest of the recording is lost"));
@@ -7619,6 +7622,38 @@ mod tests {
             NO_NEW_SEGMENT.with(|f| f.set(false));
             assert!(next.is_none());
             assert_eq!(segments_of(w), vec![spare], "the spare stands in the failed list's place");
+            assert!(close(w) < 0, "the title's Close reports the failure");
+            assert!(submit_segments(&dev, &q, &segments_of(w)), "the device stays");
+            assert_eq!(release(w), 0);
+        }
+    }
+
+    /// A mid-list split whose Close fails, where no list can even be recorded empty in its place
+    /// (the only spare's Reset fails), still leaves the failed list out of the submission, and the
+    /// title's further splits on it stop at once. Before, the failed list stayed in the recording.
+    #[test]
+    fn a_split_whose_close_fails_with_no_list_in_its_place_submits_none_of_it() {
+        unsafe {
+            let Some((dev, q, _alloc, primary, w, _rb)) = split_close_rig() else {
+                return crate::gpu::recomp::runner::skip_test("no GPU");
+            };
+            let slot = |i: usize| *(*(w as *const *const usize)).add(i);
+            let close: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(slot(9));
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(slot(2));
+            let spare = real::create_closed_pc_command_list(dev.as_raw(), D3D12_COMMAND_LIST_TYPE_DIRECT).expect("a closed list");
+            super::super::title_list::put_spare(w, spare);
+            let _heap = refuse_close(&dev, primary);
+            NO_NEW_SEGMENT.with(|f| f.set(true));
+            SEGMENT_RESET_FAILS.with(|f| f.set(true));
+            let next = split(primary, None);
+            SEGMENT_RESET_FAILS.with(|f| f.set(false));
+            assert!(next.is_none());
+            assert_eq!(segments_of(w), vec![], "the list whose Close failed is not submitted");
+            NO_NEW_SEGMENT.with(|f| f.set(false));
+            let spare2 = real::create_closed_pc_command_list(dev.as_raw(), D3D12_COMMAND_LIST_TYPE_DIRECT).expect("a closed list");
+            super::super::title_list::put_spare(w, spare2);
+            assert!(split(primary, None).is_none(), "no split goes on from the failed list");
+            assert_eq!(segments_of(w), vec![]);
             assert!(close(w) < 0, "the title's Close reports the failure");
             assert!(submit_segments(&dev, &q, &segments_of(w)), "the device stays");
             assert_eq!(release(w), 0);

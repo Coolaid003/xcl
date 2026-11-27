@@ -55,6 +55,9 @@ struct SegmentBook {
     primary_broken: bool,
     /// Other PC lists of the wrapper whose Close failed: never submitted or reused, released with it.
     unresettable: Vec<usize>,
+    /// The recording's first list (`first`, else `primary`) failed its Close and no list stands
+    /// in: the submission leaves it out until the title's next Reset.
+    first_out: bool,
 }
 
 /// Wrapper address -> split segment book (populated lazily only for lists that split).
@@ -184,6 +187,7 @@ pub(super) unsafe extern "system" fn reset(this: *mut c_void, alloc: usize, pso:
                 let b = m.entry(this as usize).or_default();
                 let mut old = std::mem::take(&mut b.extra_active);
                 old.extend(std::mem::replace(&mut b.first, stand_in));
+                b.first_out = false;
                 b.spares.extend(old.iter().copied());
                 old
             } else {
@@ -259,7 +263,9 @@ pub fn push_segments(list: *mut c_void, out: &mut Vec<*mut c_void>) -> bool {
     };
     let sg = SEGMENTS.lock().unwrap();
     let book = sg.as_ref().and_then(|m| m.get(&(list as usize)));
-    out.push(book.and_then(|b| b.first).map_or(primary, |f| f as *mut c_void));
+    if !book.is_some_and(|b| b.first_out) {
+        out.push(book.and_then(|b| b.first).map_or(primary, |f| f as *mut c_void));
+    }
     if let Some(book) = book {
         for &seg in &book.extra_active {
             out.push(seg as *mut c_void);
@@ -312,16 +318,23 @@ pub(super) unsafe fn release_segment(pc: *mut c_void) {
 
 /// The closed list `stand` takes the place of `failed`, a list of `wrapper`'s recording whose Close
 /// failed: submitted, `failed` would remove the device, and it cannot be Reset to be used again.
-/// It is kept only to be released with the wrapper (the primary is that anyway).
-pub(super) fn replace_failed(wrapper: *mut c_void, failed: *mut c_void, stand: *mut c_void) {
+/// With no `stand`, `failed` only leaves the recording. It is kept only to be released with the
+/// wrapper (the primary is that anyway).
+pub(super) fn replace_failed(wrapper: *mut c_void, failed: *mut c_void, stand: Option<*mut c_void>) {
     let primary = unsafe { *((wrapper as usize + F_PRIMARY) as *const usize) };
-    let (failed, stand) = (failed as usize, stand as usize);
+    let (failed, stand) = (failed as usize, stand.map(|s| s as usize));
     let mut sg = SEGMENTS.lock().unwrap();
     let b = sg.get_or_insert_with(HashMap::new).entry(wrapper as usize).or_default();
-    if b.first == Some(failed) || (b.first.is_none() && failed == primary) {
-        b.first = Some(stand);
-    } else if let Some(p) = b.extra_active.iter_mut().find(|p| **p == failed) {
-        *p = stand;
+    if !b.first_out && (b.first == Some(failed) || (b.first.is_none() && failed == primary)) {
+        b.first = stand;
+        b.first_out = stand.is_none();
+    } else if let Some(k) = b.extra_active.iter().position(|&p| p == failed) {
+        match stand {
+            Some(s) => b.extra_active[k] = s,
+            None => {
+                b.extra_active.remove(k);
+            }
+        }
     } else {
         return;
     }
@@ -330,6 +343,14 @@ pub(super) fn replace_failed(wrapper: *mut c_void, failed: *mut c_void, stand: *
     } else {
         b.unresettable.push(failed);
     }
+}
+
+/// Whether `pc`, a list of `wrapper`, is one whose Close failed (`replace_failed`).
+pub(super) fn close_failed(wrapper: *mut c_void, pc: *mut c_void) -> bool {
+    let primary = unsafe { *((wrapper as usize + F_PRIMARY) as *const usize) };
+    let pc = pc as usize;
+    let sg = SEGMENTS.lock().unwrap();
+    sg.as_ref().and_then(|m| m.get(&(wrapper as usize))).is_some_and(|b| b.unresettable.contains(&pc) || (pc == primary && b.primary_broken))
 }
 
 /// Add the closed segment `pc` to `wrapper`'s recording, after the ones it has.
@@ -494,7 +515,8 @@ mod tests {
     }
 
     /// A list whose Close failed leaves the recording for the closed list in its place, the
-    /// primary as the recording's first list too, and is released once, with the wrapper.
+    /// primary as the recording's first list too, or just leaves it when no list is in its place,
+    /// and is released once, with the wrapper.
     #[test]
     fn a_list_whose_close_failed_gives_its_place_and_goes_with_the_wrapper() {
         let mut vt = vec![0usize; LIST_SLOTS];
@@ -502,29 +524,40 @@ mod tests {
         vt[1] = fake_add_ref as usize;
         vt[2] = fake_release as usize;
         let fake = || Box::into_raw(Box::new(Fake { vt: vt.as_ptr(), refs: 1 }));
-        let [primary, seg, stand, stand2] = [fake(), fake(), fake(), fake()];
+        let [primary, seg, stand, stand2, seg2, primary2] = [fake(), fake(), fake(), fake(), fake(), fake()];
         let p = |f: *mut Fake| f as *mut c_void;
         unsafe {
             let o = wrap(p(primary));
-            let segs = || {
+            let segs = |o| {
                 let mut s = Vec::new();
                 assert!(push_segments(o, &mut s));
                 s
             };
-            replace_failed(o, p(primary), p(stand));
-            assert_eq!(segs(), vec![p(stand)]);
+            replace_failed(o, p(primary), Some(p(stand)));
+            assert_eq!(segs(o), vec![p(stand)]);
             activate_segment(o, p(primary), p(seg));
-            replace_failed(o, p(seg), p(stand2));
-            assert_eq!(segs(), vec![p(stand), p(stand2)]);
+            replace_failed(o, p(seg), Some(p(stand2)));
+            assert_eq!(segs(o), vec![p(stand), p(stand2)]);
+            // with no list to stand in, the failed one only leaves the recording
+            activate_segment(o, p(seg), p(seg2));
+            replace_failed(o, p(seg2), None);
+            assert_eq!(segs(o), vec![p(stand), p(stand2)]);
             {
                 let books = SEGMENTS.lock().unwrap();
                 let b = &books.as_ref().unwrap()[&(o as usize)];
                 assert!(b.primary_broken);
-                assert_eq!(b.unresettable, vec![seg as usize]);
+                assert_eq!(b.unresettable, vec![seg as usize, seg2 as usize]);
             }
+            assert!(close_failed(o, p(primary)) && close_failed(o, p(seg2)));
+            assert!(!close_failed(o, p(stand2)));
+            let o2 = wrap(p(primary2));
+            replace_failed(o2, p(primary2), None);
+            assert_eq!(segs(o2), vec![], "a failed first list with nothing in its place is not submitted");
+            assert!(close_failed(o2, p(primary2)));
             let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*(*(o as *const *const usize)).add(2));
             assert_eq!(rel(o), 0);
-            for f in [primary, seg, stand, stand2] {
+            assert_eq!(rel(o2), 0);
+            for f in [primary, seg, stand, stand2, seg2, primary2] {
                 assert_eq!((*f).refs, 0, "released once");
                 drop(Box::from_raw(f));
             }
