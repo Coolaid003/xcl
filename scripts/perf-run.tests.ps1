@@ -21,6 +21,7 @@ $oldData = $env:XCL_DATA_ROOT
 $oldDxil = $env:XCL_DXIL_CACHE
 $oldPress = $env:XCL_PRESS_AT
 $oldPipelineThreads = $env:XCL_PIPELINE_THREADS
+$oldPrepareAll = $env:XCL_PREPARE_ALL
 
 try {
     $null = New-Item -ItemType Directory -Path $scripts, $game, $bin, $userData, $userDxil
@@ -90,6 +91,7 @@ echo late child write>>"%XCL_DATA_ROOT%\MockTitle\logs\xcl.log"
     $env:XCL_DXIL_CACHE = $userDxil
     $env:XCL_PRESS_AT = '20:A,24:A'
     $env:XCL_PIPELINE_THREADS = '1'
+    $env:XCL_PREPARE_ALL = '1'
 
     # Redirected like a queued or logged run: Windows PowerShell then turns native stderr (cargo's
     # progress) into error records, which must not stop the script.
@@ -105,6 +107,7 @@ echo late child write>>"%XCL_DATA_ROOT%\MockTitle\logs\xcl.log"
     if ($manifest.cache.driver -ne 'uncontrolled') { throw 'driver cache was not labelled uncontrolled' }
     if ($manifest.environment.XCL_PRESS_AT -ne '20:A,24:A') { throw 'input schedule was not recorded' }
     if ($manifest.environment.XCL_PIPELINE_THREADS -ne '1') { throw 'an inherited XCL setting was not recorded' }
+    if ($manifest.environment.XCL_PREPARE_ALL -ne '1') { throw 'the shader preparation switch was not recorded' }
     $recordedNames = @($manifest.environment.PSObject.Properties.Name)
     if (@($recordedNames | Where-Object { $_ -in @('XCL_DATA_ROOT', 'XCL_DXIL_CACHE') -or $_ -like 'XCL_PERF_RUN_*' }).Count -ne 0) {
         throw 'per-run cache paths or test hooks were recorded'
@@ -217,6 +220,7 @@ static class Shim {
     $env:XCL_DXIL_CACHE = $oldDxil
     $env:XCL_PRESS_AT = $oldPress
     $env:XCL_PIPELINE_THREADS = $oldPipelineThreads
+    $env:XCL_PREPARE_ALL = $oldPrepareAll
     Remove-Item Env:MOCK_CARGO_MARKER, Env:MOCK_CARGO_ARTIFACT, Env:MOCK_XCL_CRASH, Env:MOCK_XCL_ARGS -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }
