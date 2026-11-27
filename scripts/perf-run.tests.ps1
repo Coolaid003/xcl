@@ -21,6 +21,7 @@ $oldTestXcl = $env:XCL_PERF_RUN_TEST_XCL
 $oldData = $env:XCL_DATA_ROOT
 $oldDxil = $env:XCL_DXIL_CACHE
 $oldPress = $env:XCL_PRESS_AT
+$oldPipelineThreads = $env:XCL_PIPELINE_THREADS
 
 try {
     $null = New-Item -ItemType Directory -Path $scripts, $game, $bin, $userData, $userDxil
@@ -73,6 +74,7 @@ exit /b 0
     $env:XCL_DATA_ROOT = $userData
     $env:XCL_DXIL_CACHE = $userDxil
     $env:XCL_PRESS_AT = '20:A,24:A'
+    $env:XCL_PIPELINE_THREADS = '1'
 
     # Redirected like a queued or logged run: Windows PowerShell then turns native stderr (cargo's
     # progress) into error records, which must not stop the script.
@@ -87,6 +89,11 @@ exit /b 0
     if (($manifest.run_order -join ',') -ne 'xcl-cold,xcl-warm') { throw 'run order was not cold then warm' }
     if ($manifest.cache.driver -ne 'uncontrolled') { throw 'driver cache was not labelled uncontrolled' }
     if ($manifest.environment.XCL_PRESS_AT -ne '20:A,24:A') { throw 'input schedule was not recorded' }
+    if ($manifest.environment.XCL_PIPELINE_THREADS -ne '1') { throw 'an inherited XCL setting was not recorded' }
+    $recordedNames = @($manifest.environment.PSObject.Properties.Name)
+    if (@($recordedNames | Where-Object { $_ -in @('XCL_DATA_ROOT', 'XCL_DXIL_CACHE') -or $_ -like 'XCL_PERF_RUN_*' }).Count -ne 0) {
+        throw 'per-run cache paths or test hooks were recorded'
+    }
     if ($manifest.workload_id_algorithm -ne 'sha256-relative-path-length-mtime-utc-ticks' -or
         $manifest.workload_id_version -ne 1) { throw 'workload identity algorithm/version was not recorded' }
     if ($manifest.workload_id -notmatch '^[0-9a-f]{64}$') { throw 'workload identity is not a full SHA-256 value' }
@@ -144,6 +151,7 @@ exit /b 0
     $env:XCL_DATA_ROOT = $oldData
     $env:XCL_DXIL_CACHE = $oldDxil
     $env:XCL_PRESS_AT = $oldPress
+    $env:XCL_PIPELINE_THREADS = $oldPipelineThreads
     Remove-Item Env:MOCK_CARGO_MARKER, Env:MOCK_XCL_CRASH -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }
