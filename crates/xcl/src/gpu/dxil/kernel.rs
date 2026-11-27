@@ -159,10 +159,18 @@ fn translate_entry(
     // SSA construction recurses along the CFG (one level per guarded memory access between
     // a register's definition and its use): a thread with a large stack for big programs
     let code = code.to_vec();
+    // a test's `XCL_BVH_WATERTIGHT` setting is per thread: carried over to the translator's
+    #[cfg(test)]
+    let wt = crate::gpu::bvh::watertight();
     std::thread::Builder::new()
         .name("xcl-dxil-translate".into())
         .stack_size(256 << 20)
-        .spawn(move || translate_on_this_thread(&code, o, entry, compact, nest, tables))
+        .spawn(move || {
+            #[cfg(test)]
+            return crate::gpu::bvh::tests::with_watertight(wt, || translate_on_this_thread(&code, o, entry, compact, nest, tables));
+            #[cfg(not(test))]
+            translate_on_this_thread(&code, o, entry, compact, nest, tables)
+        })
         .map_err(|e| format!("translator thread: {e}"))?
         .join()
         .map_err(|e| {
