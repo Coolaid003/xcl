@@ -7481,10 +7481,13 @@ mod tests {
     }
 
     /// A direct list of a title wrapper, its queue and allocator, and a readback buffer for
-    /// `mark` (None: no adapter).
-    unsafe fn split_close_rig() -> Option<(ID3D12Device, ID3D12CommandQueue, ID3D12CommandAllocator, *mut c_void, *mut c_void, ID3D12Resource)> {
+    /// `mark` (Err: why the test cannot run here).
+    unsafe fn split_close_rig() -> Result<(ID3D12Device, ID3D12CommandQueue, ID3D12CommandAllocator, *mut c_void, *mut c_void, ID3D12Resource), &'static str> {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-        let dev = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0).ok()?;
+        let dev = crate::gpu::agility::create_device(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0).map_err(|_| "no GPU")?;
+        if !close_refuses_open_query(&dev) {
+            return Err("Close does not refuse an open pipeline-statistics query");
+        }
         let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
         let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: ty, ..Default::default() }).unwrap();
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
@@ -7507,7 +7510,19 @@ mod tests {
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
         dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).unwrap();
-        Some((dev, q, alloc, primary, w, rb.unwrap()))
+        Ok((dev, q, alloc, primary, w, rb.unwrap()))
+    }
+
+    /// Whether the runtime refuses to Close a list of its own with a query begun as `refuse_close`
+    /// does (vkd3d-proton under Wine records it and closes the list: #2622).
+    unsafe fn close_refuses_open_query(dev: &ID3D12Device) -> bool {
+        let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(ty).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, ty, &alloc, None).unwrap();
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, Count: 1, NodeMask: 0 }, &mut heap).unwrap();
+        list.BeginQuery(heap.as_ref().unwrap(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+        list.Close().is_err()
     }
 
     /// The PC lists `w`'s submit runs.
@@ -7554,8 +7569,9 @@ mod tests {
     #[test]
     fn a_split_whose_close_fails_leaves_that_list_out_and_goes_on() {
         unsafe {
-            let Some((dev, q, alloc, primary, w, rb)) = split_close_rig() else {
-                return crate::gpu::recomp::runner::skip_test("no GPU");
+            let (dev, q, alloc, primary, w, rb) = match split_close_rig() {
+                Ok(r) => r,
+                Err(why) => return crate::gpu::recomp::runner::skip_test(why),
             };
             let slot = |i: usize| *(*(w as *const *const usize)).add(i);
             let close: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(slot(9));
@@ -7607,8 +7623,9 @@ mod tests {
     #[test]
     fn a_split_whose_close_fails_without_a_list_to_go_on_in_submits_none_of_it() {
         unsafe {
-            let Some((dev, q, _alloc, primary, w, _rb)) = split_close_rig() else {
-                return crate::gpu::recomp::runner::skip_test("no GPU");
+            let (dev, q, _alloc, primary, w, _rb) = match split_close_rig() {
+                Ok(r) => r,
+                Err(why) => return crate::gpu::recomp::runner::skip_test(why),
             };
             let slot = |i: usize| *(*(w as *const *const usize)).add(i);
             let close: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(slot(9));
@@ -7634,8 +7651,9 @@ mod tests {
     #[test]
     fn a_split_whose_close_fails_with_no_list_in_its_place_submits_none_of_it() {
         unsafe {
-            let Some((dev, q, _alloc, primary, w, _rb)) = split_close_rig() else {
-                return crate::gpu::recomp::runner::skip_test("no GPU");
+            let (dev, q, _alloc, primary, w, _rb) = match split_close_rig() {
+                Ok(r) => r,
+                Err(why) => return crate::gpu::recomp::runner::skip_test(why),
             };
             let slot = |i: usize| *(*(w as *const *const usize)).add(i);
             let close: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(slot(9));
