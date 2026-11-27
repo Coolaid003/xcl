@@ -13,11 +13,10 @@ $bin = Join-Path $fixture 'bin'
 $userData = Join-Path $fixture 'user-data'
 $userDxil = Join-Path $fixture 'user-dxil'
 $cargoMarker = Join-Path $fixture 'cargo.txt'
+$cargoArtifact = Join-Path $fixture 'cargo-artifact.json'
 $runLog = Join-Path $fixture 'run.log'
 $mockXcl = Join-Path $bin 'mock-xcl.cmd'
 $oldPath = $env:PATH
-$oldTest = $env:XCL_PERF_RUN_TESTING
-$oldTestXcl = $env:XCL_PERF_RUN_TEST_XCL
 $oldData = $env:XCL_DATA_ROOT
 $oldDxil = $env:XCL_DXIL_CACHE
 $oldPress = $env:XCL_PRESS_AT
@@ -35,6 +34,7 @@ try {
 @echo off
 echo %* > "%MOCK_CARGO_MARKER%"
 >&2 echo synthetic build progress
+type "%MOCK_CARGO_ARTIFACT%"
 exit /b 0
 '@ | Set-Content -LiteralPath (Join-Path $bin 'cargo.cmd') -Encoding Ascii
     @'
@@ -62,6 +62,13 @@ echo Log: %XCL_DATA_ROOT%\MockTitle\logs\xcl.log
 exit /b 0
 '@ | Set-Content -LiteralPath $mockXcl -Encoding Ascii
 
+    # Cargo reports the executable it built; a stale one at the default target path must not run.
+    [ordered]@{ reason = 'compiler-artifact'; target = [ordered]@{ name = 'xcl'; kind = @('bin') }; executable = $mockXcl } |
+        ConvertTo-Json -Compress | Set-Content -LiteralPath $cargoArtifact -Encoding Ascii
+    $staleXcl = Join-Path $repo 'target\release\xcl.exe'
+    $null = New-Item -ItemType Directory -Path (Split-Path $staleXcl -Parent)
+    'stale build' | Set-Content -LiteralPath $staleXcl -Encoding Ascii
+
     & git.exe -C $repo init | Out-Null
     & git.exe -C $repo add .
     & git.exe -C $repo -c user.name='XCL test' -c user.email='xcl-test@example.invalid' -c commit.gpgsign=false commit -m fixture | Out-Null
@@ -69,8 +76,7 @@ exit /b 0
 
     $env:PATH = $bin + [IO.Path]::PathSeparator + $oldPath
     $env:MOCK_CARGO_MARKER = $cargoMarker
-    $env:XCL_PERF_RUN_TESTING = '1'
-    $env:XCL_PERF_RUN_TEST_XCL = $mockXcl
+    $env:MOCK_CARGO_ARTIFACT = $cargoArtifact
     $env:XCL_DATA_ROOT = $userData
     $env:XCL_DXIL_CACHE = $userDxil
     $env:XCL_PRESS_AT = '20:A,24:A'
@@ -111,7 +117,7 @@ exit /b 0
     if ($env:XCL_DATA_ROOT -ne $userData -or $env:XCL_DXIL_CACHE -ne $userDxil) { throw 'the caller environment was not restored' }
     if (-not (Test-Path -LiteralPath (Join-Path $userData 'sentinel.txt')) -or -not (Test-Path -LiteralPath (Join-Path $userDxil 'sentinel.txt'))) { throw 'a user cache was touched' }
     if (Test-Path -LiteralPath (Join-Path ([IO.Path]::GetTempPath()) ("xcl-perf-$($manifest.cache.identity)"))) { throw 'the ephemeral cache was not removed' }
-    if ((Get-Content -LiteralPath $cargoMarker -Raw) -notmatch 'build --locked --release -p xcl') { throw 'release build command was not run' }
+    if ((Get-Content -LiteralPath $cargoMarker -Raw) -notmatch 'build --locked --release -p xcl --bin xcl --message-format=json-render-diagnostics') { throw 'release build command was not run' }
 
     $null = New-Item -ItemType Directory -Path $otherGame -Force
     'a different title build with the same folder leaf' | Set-Content -LiteralPath (Join-Path $otherGame 'game-data.bin') -Encoding Ascii
@@ -146,12 +152,10 @@ exit /b 0
     Write-Host 'perf-run tests: all assertions passed'
 } finally {
     $env:PATH = $oldPath
-    $env:XCL_PERF_RUN_TESTING = $oldTest
-    $env:XCL_PERF_RUN_TEST_XCL = $oldTestXcl
     $env:XCL_DATA_ROOT = $oldData
     $env:XCL_DXIL_CACHE = $oldDxil
     $env:XCL_PRESS_AT = $oldPress
     $env:XCL_PIPELINE_THREADS = $oldPipelineThreads
-    Remove-Item Env:MOCK_CARGO_MARKER, Env:MOCK_XCL_CRASH -ErrorAction SilentlyContinue
+    Remove-Item Env:MOCK_CARGO_MARKER, Env:MOCK_CARGO_ARTIFACT, Env:MOCK_XCL_CRASH -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }

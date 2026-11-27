@@ -89,7 +89,9 @@ $outPath = [IO.Path]::GetFullPath($OutDir)
 Push-Location $root
 try {
     $ErrorActionPreference = 'Continue'
-    & cargo build --locked --release -p xcl
+    # Cargo's JSON messages name the executable it built, wherever CARGO_TARGET_DIR or a config
+    # puts it; a fixed target\release path could launch an older build. Diagnostics stay on stderr.
+    $buildMessages = @(& cargo build --locked --release -p xcl --bin xcl --message-format=json-render-diagnostics)
     $buildExit = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = 'Stop'
@@ -100,11 +102,16 @@ if (@(Run-Git -Arguments @('status', '--porcelain', '--untracked-files=all')).Co
     throw 'the worktree changed during the release build'
 }
 
-$xcl = Join-Path $root 'target\release\xcl.exe'
-# Test scripts use a command file after still exercising the clean-tree and release-build steps.
-if ($env:XCL_PERF_RUN_TESTING -eq '1' -and $env:XCL_PERF_RUN_TEST_XCL) {
-    $xcl = $env:XCL_PERF_RUN_TEST_XCL
+$xcl = $null
+foreach ($line in $buildMessages) {
+    if (-not ([string]$line).StartsWith('{')) { continue }
+    $message = $line | ConvertFrom-Json
+    if ($message.reason -eq 'compiler-artifact' -and $message.target.name -eq 'xcl' -and
+        @($message.target.kind) -contains 'bin' -and $message.executable) {
+        $xcl = $message.executable
+    }
 }
+if (-not $xcl) { throw 'cargo reported no xcl executable for the release build' }
 if (-not (Test-Path -LiteralPath $xcl)) { throw "release build did not produce $xcl" }
 
 $cacheId = [guid]::NewGuid().ToString('n')
@@ -246,7 +253,7 @@ try {
         version = 1
         commit = $commit
         dirty = $false
-        build = [ordered]@{ profile = 'release'; command = 'cargo build --locked --release -p xcl' }
+        build = [ordered]@{ profile = 'release'; command = 'cargo build --locked --release -p xcl --bin xcl' }
         workload_id = $workloadIdentity.id
         workload_id_algorithm = $workloadIdentity.algorithm
         workload_id_version = $workloadIdentity.version
