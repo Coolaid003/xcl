@@ -293,6 +293,10 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
   `XCL_PSO_TRACE=1` logs every driver compile. A huge compute program the driver refuses is
   logged with the driver's verdict (`the driver refused the compute PSO of record HASH … with
   0x…`): its dispatches are skipped.
+- With `XCL_FAULT_DUMP=1`, a title's unhandled exception also logs the memory around each register,
+  the faulting address and, for a fault below 4 GiB, that address under the upper half of the
+  registers that point at memory: 256 bytes on either side as 32-bit words, at most 300 lines for
+  each of the first 2 faults.
 - With `XCL_DRED=1`, a D3D12 device removal logs GPU breadcrumbs in `xcl.log`.
   XCL examines up to 4,096 command lists and reports up to 64 unfinished lists, starting with
   those on which the GPU completed at least one operation. For each, it names the translated
