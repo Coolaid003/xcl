@@ -2074,10 +2074,10 @@ unsafe impl Send for QueueUploads {}
 static ON_QUEUE: Mutex<BTreeMap<usize, QueueUploads>> = Mutex::new(BTreeMap::new());
 
 /// The memory line of the texture upload buffers (`XCL_ACTIVITY`): system memory the process holds
-/// for them, idle and not yet read by the GPU.
+/// for them, idle, and submitted but not yet taken back (`reclaim`: done on the GPU or not).
 pub fn upload_line() -> String {
     let in_flight: u64 = ON_QUEUE.lock().unwrap().values().map(|q| q.bytes).sum();
-    format!("texture upload buffers: {} MB idle, {} MB the GPU has not read yet", texture_upload::idle_bytes() >> 20, in_flight >> 20)
+    format!("texture upload buffers: {} MB idle, {} MB submitted and not taken back yet", texture_upload::idle_bytes() >> 20, in_flight >> 20)
 }
 
 /// upload buffers the GPU has not read yet, before a submit waits for it: a moment past the first,
