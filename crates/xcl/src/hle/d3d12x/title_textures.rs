@@ -1349,11 +1349,21 @@ fn watch_ranges(regions: &[(usize, usize)], mut wanted: Vec<(usize, usize)>) -> 
 /// failed multi-page ranges at 4 KiB boundaries so all still-committed pages are copied in O(log N)
 /// calls and only unreadable pages are zeroed.
 unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) {
+    copy_committed(src, dst, len, true);
+}
+
+/// `copy_committed_region` that leaves the bytes of an unreadable page in `dst` as they were: a
+/// buffer mirror keeps what it had of a page the title freed or protected since.
+pub(super) unsafe fn copy_committed_region_keeping(src: usize, dst: *mut u8, len: usize) {
+    copy_committed(src, dst, len, false);
+}
+
+unsafe fn copy_committed(src: usize, dst: *mut u8, len: usize, zero_unreadable: bool) {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     const PAGE: usize = 0x1000;
 
-    unsafe fn copy_rec(proc: *mut c_void, src: usize, dst: *mut u8, len: usize) {
+    unsafe fn copy_rec(proc: *mut c_void, src: usize, dst: *mut u8, len: usize, zero_unreadable: bool) {
         if len == 0 {
             return;
         }
@@ -1367,16 +1377,18 @@ unsafe fn copy_committed_region(src: usize, dst: *mut u8, len: usize) {
         let len = len - read;
         let page_end = (src & !(PAGE - 1)).saturating_add(PAGE).min(src + len);
         if page_end == src + len {
-            std::ptr::write_bytes(dst, 0, len);
+            if zero_unreadable {
+                std::ptr::write_bytes(dst, 0, len);
+            }
             return;
         }
         let mid = ((src + len / 2) & !(PAGE - 1)).max(page_end);
         let left = mid - src;
-        copy_rec(proc, src, dst, left);
-        copy_rec(proc, mid, dst.add(left), len - left);
+        copy_rec(proc, src, dst, left, zero_unreadable);
+        copy_rec(proc, mid, dst.add(left), len - left, zero_unreadable);
     }
 
-    copy_rec(GetCurrentProcess(), src, dst, len);
+    copy_rec(GetCurrentProcess(), src, dst, len, zero_unreadable);
 }
 
 /// `len` bytes at `at`: the committed, readable pages copied, the rest zero (a streaming pool
