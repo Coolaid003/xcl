@@ -2983,6 +2983,7 @@ unsafe fn deferred_segment(wrapper: *mut c_void, list: *mut c_void, ty: D3D12_CO
 /// unsubmitted list). If this list already recorded a `Write64BitValue*` to a different cell,
 /// we split into a new deferred PC segment so earlier `Write64` signals run BEFORE this wait.
 unsafe fn wait_memory(list: *mut c_void, va: u64, width: u8, comparison: u32, value: u64, mask: u64, what: &str) {
+    crate::prof_zone!("Wait32/64BitValueX (CPU)");
     static N: AtomicU64 = AtomicU64::new(0);
     let n = width as u64;
     if !va.is_multiple_of(n) {

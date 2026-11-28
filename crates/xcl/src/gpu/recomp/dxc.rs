@@ -490,6 +490,7 @@ fn pool() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<Job>> {
 
 /// Compile HLSL to signed DXIL. `profile` e.g. "cs_6_6"; `extra` are dxc arguments.
 pub fn compile(src: &str, entry: &str, profile: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
+    crate::prof_zone!("DXC compile (incl. queue wait)", format!("{profile} {entry}, {} B HLSL", src.len()));
     let (reply, rx) = std::sync::mpsc::channel();
     let job = Job { src: src.into(), entry: entry.into(), profile: profile.into(), extra: extra.iter().map(|s| s.to_string()).collect(), reply, wanted: crate::hle::d3d12x::pso_async::wanted_here() };
     pool().lock().unwrap().send(job).map_err(|_| "DXC: no compile threads".to_string())?;
@@ -501,6 +502,7 @@ pub fn compile(src: &str, entry: &str, profile: &str, extra: &[&str]) -> Result<
 pub const UNOPTIMISED_ABOVE: usize = 8 * 1024 * 1024;
 
 fn compile_here(src: &str, entry: &str, profile: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
+    crate::prof_zone!("DXC compile (worker)", format!("{profile} {entry}, {} B HLSL", src.len()));
     // compute (also what MS and GS programs run as): DXC's time for its memory accesses is
     // linear this way (`emit::linked_form`). Anything wrong with it: as one program, as before.
     if profile.starts_with("cs_") && linking() {

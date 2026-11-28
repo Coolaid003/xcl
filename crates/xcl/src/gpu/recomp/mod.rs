@@ -1498,6 +1498,7 @@ pub(crate) fn needs_coherent_mem(insts: &[Decoded]) -> bool {
 }
 
 pub fn translate(code: &[u8], opt: &Options) -> Result<Translation, String> {
+    crate::prof_zone!("recompile RDNA2 -> HLSL", format!("{} B", code.len()));
     let program = code;
     let normalized;
     let opt = if opt.mem_windows & HEAP_WINDOWS != 0 {
