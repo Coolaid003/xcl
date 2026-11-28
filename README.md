@@ -370,10 +370,53 @@ xcl rpf D:\data\shaders.rpf --extract NAME --out folder
 
 </details>
 
+## Reproducible cold and warm runs
+
+On a clean commit, build and run the same title once with fresh XCL caches and once with those
+exact caches warm:
+
+```powershell
+.\scripts\perf-run.ps1 -Game 'D:\Games\SomeTitle' -OutDir 'D:\xcl-perf\run-1' -Seconds 120
+```
+
+The script builds `xcl` in release mode and refuses a dirty worktree or a non-empty output
+folder. `-Seconds` counts from the title's start; an XCL-cold run first prepares every shader of
+the title, which can take far longer than the default two minutes allowed for startup, so give it
+`-StartupTimeoutSeconds` as `smoke.ps1` takes. Both runs use a new temporary `XCL_DATA_ROOT` and `XCL_DXIL_CACHE`; the warm run reuses
+the cold run's directories. They are deleted afterwards, and existing user caches are never read,
+changed, or deleted. The output folder contains only each run's `xcl.log` and `report.json`, plus
+a versioned `manifest.json` with the commit, run order, hardware/toolchain, every `XCL_*`
+setting the runs inherit (except the cache paths above), cache identity, durations, and exit status. It contains no game files or cache data.
+A run that crashes before writing its report keeps its log and exit code in the manifest.
+
+The manifest identifies the workload with a SHA-256 metadata fingerprint over its sorted relative
+file paths, lengths, and UTC modification-time ticks. Only the fingerprint and its algorithm/version
+are recorded; the inventory's file names and absolute paths are not persisted. This is a metadata
+fingerprint, not a content hash: a content change that preserves the path, length, and modification
+time is not detected.
+
+The manifest calls these states **XCL-cold** and **XCL-warm**. GPU driver caches are
+driver-controlled and are explicitly recorded as `uncontrolled`; this is not a fully cold-driver
+benchmark.
+
+Compare two completed artifact folders without modifying them:
+
+```powershell
+.\scripts\perf-compare.ps1 -Baseline 'D:\xcl-perf\main' -Candidate 'D:\xcl-perf\change' > comparison.json
+```
+
+The console shows the raw cold/warm duration and exit/timeout state; the redirected JSON keeps
+those values and their raw deltas. The tool refuses different workload fingerprints or identity
+algorithm/versions, run order, requested duration or startup timeout, runtime environment, system,
+GPU, or GPU driver. Missing values are labelled as missing; it does not infer significance or
+percentages.
+
 ## Tests
 
 ```powershell
 .\scripts\test.ps1                         # cargo build --workspace + cargo test --workspace
+.\scripts\perf-run.tests.ps1               # cold/warm runner fixture (no game is run)
+.\scripts\perf-compare.tests.ps1           # comparison fixture (synthetic artifacts)
 ```
 
 Unit tests, an end-to-end test with our own "console title" (`tests/testtitle`) and GPU tests
