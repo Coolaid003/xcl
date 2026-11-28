@@ -48,8 +48,16 @@ struct SegmentBook {
     spares: Vec<usize>,
     /// A PC command list recording in place of `primary`: at the title's Reset the GPU had not
     /// finished primary's last submit, and the PC does not let a list be submitted again before
-    /// that (#1452, debug layer id 553). A console does.
+    /// that (#1452, debug layer id 553). A console does. Also the closed list in the place of a
+    /// primary whose Close failed (`replace_failed`).
     first: Option<usize>,
+    /// `primary`'s Close failed: no Reset opens it again, so the title's Reset records on another list.
+    primary_broken: bool,
+    /// Other PC lists of the wrapper whose Close failed: never submitted or reused, released with it.
+    unresettable: Vec<usize>,
+    /// The recording's first list (`first`, else `primary`) failed its Close and no list stands
+    /// in: the submission leaves it out until the title's next Reset.
+    first_out: bool,
 }
 
 /// Wrapper address -> split segment book (populated lazily only for lists that split).
@@ -149,12 +157,14 @@ unsafe extern "system" fn close(this: *mut c_void) -> HRESULT {
 /// (calling directly rather than through the dual-dispatch vtable thunk so console state always
 /// resets even though this wrapper sits in `xcl.exe`), restores `F_BACKING = F_PRIMARY`, and moves
 /// any extra split segments into the per-list spare pool. While the GPU has not finished
-/// primary's last submit, the new recording goes onto a spare instead (`first`). The newer console
-/// layout's Reset (#139) reaches it through `list_x::reset_x` on the active PC list.
+/// primary's last submit, or when primary's Close failed, the new recording goes onto a spare
+/// instead (`first`). The newer console layout's Reset (#139) reaches it through
+/// `list_x::reset_x` on the active PC list.
 pub(super) unsafe extern "system" fn reset(this: *mut c_void, alloc: usize, pso: usize) -> HRESULT {
     let primary = *((this as usize + F_PRIMARY) as *const *mut c_void);
     let adopted = super::real::is_adopted(primary);
-    let stand_in = if adopted && super::alloc_pool::in_flight(primary as usize) {
+    let primary_broken = SEGMENTS.lock().unwrap().as_ref().and_then(|m| m.get(&(this as usize))).is_some_and(|b| b.primary_broken);
+    let stand_in = if adopted && (primary_broken || super::alloc_pool::in_flight(primary as usize)) {
         super::list_x::reset_stand_in(this, primary, alloc, pso)
     } else {
         None
@@ -177,6 +187,7 @@ pub(super) unsafe extern "system" fn reset(this: *mut c_void, alloc: usize, pso:
                 let b = m.entry(this as usize).or_default();
                 let mut old = std::mem::take(&mut b.extra_active);
                 old.extend(std::mem::replace(&mut b.first, stand_in));
+                b.first_out = false;
                 b.spares.extend(old.iter().copied());
                 old
             } else {
@@ -252,7 +263,9 @@ pub fn push_segments(list: *mut c_void, out: &mut Vec<*mut c_void>) -> bool {
     };
     let sg = SEGMENTS.lock().unwrap();
     let book = sg.as_ref().and_then(|m| m.get(&(list as usize)));
-    out.push(book.and_then(|b| b.first).map_or(primary, |f| f as *mut c_void));
+    if !book.is_some_and(|b| b.first_out) {
+        out.push(book.and_then(|b| b.first).map_or(primary, |f| f as *mut c_void));
+    }
     if let Some(book) = book {
         for &seg in &book.extra_active {
             out.push(seg as *mut c_void);
@@ -290,6 +303,54 @@ pub(super) fn pop_spare(wrapper: *mut c_void) -> Option<*mut c_void> {
 pub(super) fn put_spare(wrapper: *mut c_void, pc: *mut c_void) {
     let mut sg = SEGMENTS.lock().unwrap();
     sg.get_or_insert_with(HashMap::new).entry(wrapper as usize).or_default().spares.push(pc as usize);
+}
+
+/// Release a PC list that was to be a split segment and will not be (its Reset failed), as
+/// `release` does the segments of a recording.
+pub(super) unsafe fn release_segment(pc: *mut c_void) {
+    if let Some(m) = WRAPPER_OF.lock().unwrap().as_mut() {
+        m.remove(&(pc as usize));
+    }
+    super::bind::forget(pc);
+    let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(pc, 2));
+    rel(pc);
+}
+
+/// The closed list `stand` takes the place of `failed`, a list of `wrapper`'s recording whose Close
+/// failed: submitted, `failed` would remove the device, and it cannot be Reset to be used again.
+/// With no `stand`, `failed` only leaves the recording. It is kept only to be released with the
+/// wrapper (the primary is that anyway).
+pub(super) fn replace_failed(wrapper: *mut c_void, failed: *mut c_void, stand: Option<*mut c_void>) {
+    let primary = unsafe { *((wrapper as usize + F_PRIMARY) as *const usize) };
+    let (failed, stand) = (failed as usize, stand.map(|s| s as usize));
+    let mut sg = SEGMENTS.lock().unwrap();
+    let b = sg.get_or_insert_with(HashMap::new).entry(wrapper as usize).or_default();
+    if !b.first_out && (b.first == Some(failed) || (b.first.is_none() && failed == primary)) {
+        b.first = stand;
+        b.first_out = stand.is_none();
+    } else if let Some(k) = b.extra_active.iter().position(|&p| p == failed) {
+        match stand {
+            Some(s) => b.extra_active[k] = s,
+            None => {
+                b.extra_active.remove(k);
+            }
+        }
+    } else {
+        return;
+    }
+    if failed == primary {
+        b.primary_broken = true;
+    } else {
+        b.unresettable.push(failed);
+    }
+}
+
+/// Whether `pc`, a list of `wrapper`, is one whose Close failed (`replace_failed`).
+pub(super) fn close_failed(wrapper: *mut c_void, pc: *mut c_void) -> bool {
+    let primary = unsafe { *((wrapper as usize + F_PRIMARY) as *const usize) };
+    let pc = pc as usize;
+    let sg = SEGMENTS.lock().unwrap();
+    sg.as_ref().and_then(|m| m.get(&(wrapper as usize))).is_some_and(|b| b.unresettable.contains(&pc) || (pc == primary && b.primary_broken))
 }
 
 /// Add the closed segment `pc` to `wrapper`'s recording, after the ones it has.
@@ -405,14 +466,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             if let Some(m) = wg.as_mut() {
                 m.remove(&(pc as usize));
                 if let Some(ref b) = book {
-                    for &seg in b.extra_active.iter().chain(b.spares.iter()).chain(b.first.iter()) {
+                    for &seg in b.extra_active.iter().chain(b.spares.iter()).chain(b.first.iter()).chain(b.unresettable.iter()) {
                         m.remove(&seg);
                     }
                 }
             }
         }
         if let Some(b) = book {
-            for seg in b.extra_active.into_iter().chain(b.spares.into_iter()).chain(b.first) {
+            for seg in b.extra_active.into_iter().chain(b.spares.into_iter()).chain(b.first).chain(b.unresettable) {
                 let raw = seg as *mut c_void;
                 super::bind::forget(raw);
                 let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(raw, 2));
@@ -451,6 +512,56 @@ mod tests {
     }
     unsafe extern "system" fn fake_this(this: *mut c_void, a: u64, b: u64, c: u64, d: u64) -> u64 {
         this as u64 + a + 10 * b + 100 * c + 1000 * d
+    }
+
+    /// A list whose Close failed leaves the recording for the closed list in its place, the
+    /// primary as the recording's first list too, or just leaves it when no list is in its place,
+    /// and is released once, with the wrapper.
+    #[test]
+    fn a_list_whose_close_failed_gives_its_place_and_goes_with_the_wrapper() {
+        let mut vt = vec![0usize; LIST_SLOTS];
+        vt[0] = fake_qi as usize;
+        vt[1] = fake_add_ref as usize;
+        vt[2] = fake_release as usize;
+        let fake = || Box::into_raw(Box::new(Fake { vt: vt.as_ptr(), refs: 1 }));
+        let [primary, seg, stand, stand2, seg2, primary2] = [fake(), fake(), fake(), fake(), fake(), fake()];
+        let p = |f: *mut Fake| f as *mut c_void;
+        unsafe {
+            let o = wrap(p(primary));
+            let segs = |o| {
+                let mut s = Vec::new();
+                assert!(push_segments(o, &mut s));
+                s
+            };
+            replace_failed(o, p(primary), Some(p(stand)));
+            assert_eq!(segs(o), vec![p(stand)]);
+            activate_segment(o, p(primary), p(seg));
+            replace_failed(o, p(seg), Some(p(stand2)));
+            assert_eq!(segs(o), vec![p(stand), p(stand2)]);
+            // with no list to stand in, the failed one only leaves the recording
+            activate_segment(o, p(seg), p(seg2));
+            replace_failed(o, p(seg2), None);
+            assert_eq!(segs(o), vec![p(stand), p(stand2)]);
+            {
+                let books = SEGMENTS.lock().unwrap();
+                let b = &books.as_ref().unwrap()[&(o as usize)];
+                assert!(b.primary_broken);
+                assert_eq!(b.unresettable, vec![seg as usize, seg2 as usize]);
+            }
+            assert!(close_failed(o, p(primary)) && close_failed(o, p(seg2)));
+            assert!(!close_failed(o, p(stand2)));
+            let o2 = wrap(p(primary2));
+            replace_failed(o2, p(primary2), None);
+            assert_eq!(segs(o2), vec![], "a failed first list with nothing in its place is not submitted");
+            assert!(close_failed(o2, p(primary2)));
+            let rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*(*(o as *const *const usize)).add(2));
+            assert_eq!(rel(o), 0);
+            assert_eq!(rel(o2), 0);
+            for f in [primary, seg, stand, stand2, seg2, primary2] {
+                assert_eq!((*f).refs, 0, "released once");
+                drop(Box::from_raw(f));
+            }
+        }
     }
 
     /// The SDK's inline writers check `write < end` (or `write + n <= end`): never room here.
